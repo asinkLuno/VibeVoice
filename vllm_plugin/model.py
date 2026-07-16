@@ -724,9 +724,12 @@ class VibeVoiceDummyInputsBuilder(BaseDummyInputsBuilder[VibeVoiceProcessingInfo
         mm_options: Mapping[str, Any] | None = None,
     ) -> ProcessorInputs:
         """Build ProcessorInputs for dummy profiling."""
+        dummy_mm_data = self.get_dummy_mm_data(seq_len, mm_counts, mm_options)
+        dummy_mm_items = self.info.parse_mm_data(dummy_mm_data, validate=False)
         return ProcessorInputs(
             prompt=self.get_dummy_text(mm_counts),
-            mm_data=self.get_dummy_mm_data(seq_len, mm_counts, mm_options),
+            mm_data_items=dummy_mm_items,
+            tokenization_kwargs={"truncation": False},
         )
 
 

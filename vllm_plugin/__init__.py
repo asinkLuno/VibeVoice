@@ -28,7 +28,7 @@ def register_vibevoice():
     - VibeVoiceForCausalLM with vLLM ModelRegistry
     """
     # Register the configuration class with transformers
-    AutoConfig.register("vibevoice", VibeVoiceConfig)
+    AutoConfig.register("vibevoice", VibeVoiceConfig, exist_ok=True)
 
     # Register the tokenizer with transformers.
     # IMPORTANT (ASR): Align with the PyTorch ASR path.
