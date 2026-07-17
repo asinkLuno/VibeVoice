@@ -9,6 +9,8 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.85}"
 PYTHON="${PYTHON:-/usr/local/python3.12.13/bin/python}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CHAT_TEMPLATE="${CHAT_TEMPLATE:-$SCRIPT_DIR/../vllm_plugin/chat_templates/vibevoice.jinja}"
 
 export ASCEND_RT_VISIBLE_DEVICES
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
@@ -34,5 +36,6 @@ exec /usr/local/python3.12.13/bin/vllm serve "$MODEL_PATH" \
   --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
   --no-enable-prefix-caching \
   --enable-chunked-prefill \
+  --chat-template "$CHAT_TEMPLATE" \
   --chat-template-content-format openai \
   --allowed-local-media-path /data1
