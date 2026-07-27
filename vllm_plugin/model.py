@@ -495,6 +495,13 @@ def _is_streaming_asr(hf_config) -> bool:
 class VibeVoiceProcessingInfo(BaseProcessingInfo):
     """Processing info for VibeVoice multimodal model."""
 
+    def get_data_parser(self) -> MultiModalDataParser:
+        """Parse and resample audio at VibeVoice's native 24 kHz.
+
+        Also keeps a per-item ``None`` alive for streaming sessions.
+        """
+        return _NoneTolerantAudioParser(target_sr=24000)
+
     def get_hf_config(self):
         return self.ctx.get_hf_config()
 
@@ -802,12 +809,6 @@ class VibeVoiceMultiModalProcessor(BaseMultiModalProcessor[VibeVoiceProcessingIn
     Handles the conversion of raw audio inputs to model-ready features,
     and manages the prompt token replacement for audio placeholders.
     """
-    
-    def _get_data_parser(self) -> MultiModalDataParser:
-        """Create a data parser with the correct target sample rate (24kHz)."""
-        # VibeVoice requires 24kHz, not 16kHz (Whisper default)
-        target_sr = 24000
-        return _NoneTolerantAudioParser(target_sr=target_sr)
     
     def _call_hf_processor(
         self,
