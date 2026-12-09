@@ -481,6 +481,12 @@ def _is_streaming_asr(hf_config) -> bool:
     archs = _cfg_get(hf_config, "architectures", None) or []
     return any("Streaming" in str(a) for a in archs)
 
+# Maximum audio duration in seconds, default 3660 (61 min) matches the
+# model's designed capacity. Override via env to guard against OOM on GPUs
+# with less VRAM. See https://github.com/microsoft/VibeVoice/issues/210
+_MAX_AUDIO_SECONDS = float(os.environ.get("VIBEVOICE_MAX_AUDIO_DURATION", "3660"))
+
+
 
 class VibeVoiceProcessingInfo(BaseProcessingInfo):
     """Processing info for VibeVoice multimodal model."""
@@ -627,8 +633,8 @@ class VibeVoiceProcessingInfo(BaseProcessingInfo):
             # speech_start + window frames + speech_end
             return {"audio": geometry.window_frames + 2}
 
-        # Upper bound: 61-minute audio at 24 kHz
-        max_audio_samples = 61 * 60 * sample_rate  # 88,464,000
+        # Upper bound: default 61-minute audio at native sample rate (env-tunable)
+        max_audio_samples = int(_MAX_AUDIO_SECONDS * sample_rate)
         max_audio_tokens = int(np.ceil(max_audio_samples / compress_ratio)) + 3
 
         # Cannot exceed the model's context window
@@ -672,8 +678,8 @@ class VibeVoiceDummyInputsBuilder(BaseDummyInputsBuilder[VibeVoiceProcessingInfo
         if geometry is not None:
             return geometry.window_samples
 
-        # Upper bound: 61-minute audio at 24 kHz
-        max_hour_samples = 61 * 60 * sample_rate  # 88,464,000
+        # Upper bound: default 61-minute audio at native sample rate (env-tunable)
+        max_hour_samples = int(_MAX_AUDIO_SECONDS * sample_rate)
         max_tokens_from_audio = int(np.ceil(max_hour_samples / compress_ratio)) + 3
         # Cannot exceed model context window
         max_tokens = min(max_tokens_from_audio, seq_len)
