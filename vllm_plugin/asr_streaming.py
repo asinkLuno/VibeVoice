@@ -307,14 +307,6 @@ def chunk_segments(chunk_texts: List[str],
     return segments
 
 
-def segments_to_text(segments: List[Dict]) -> str:
-    """Render segments as the plain transcript, one line per segment."""
-    return "\n".join(
-        f"Speaker {seg.get('Speaker', '?')}: {seg.get('Content', '')}"
-        for seg in segments
-    )
-
-
 def _srt_time(seconds: float) -> str:
     ms = int(round(seconds * 1000))
     h, ms = divmod(ms, 3_600_000)

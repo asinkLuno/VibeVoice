@@ -247,10 +247,6 @@ class StreamingSession:
         self._windows: List[np.ndarray] = []
         self._turn = 0
         self.max_new_tokens = max_new_tokens
-        # Per-chunk generated token ids, kept for the HF token-level comparison.
-        # Text equality is not enough: two token sequences can detokenize to the
-        # same string, and a divergence that starts invisible compounds.
-        self.chunk_token_ids: List[List[int]] = []
 
         self.sampling_params = SamplingParams(
             temperature=temperature,
@@ -267,9 +263,6 @@ class StreamingSession:
             detokenize=True,
         )
 
-    @property
-    def num_windows(self) -> int:
-        return len(self._windows)
 
     async def push(self, window) -> str:
         """Transcribe one window of audio and advance the session."""
@@ -339,7 +332,6 @@ class StreamingSession:
             gen.pop()
 
         self._tokens = tokens + gen + [self.text_chunk_end_id]
-        self.chunk_token_ids.append(gen)
         return _strip_specials(out.outputs[0].text)
 
     async def transcribe(self, audio):

@@ -107,17 +107,7 @@ from vllm.multimodal.processing import (
     PromptUpdate,
     PromptUpdateDetails,
 )
-try:
-    # Try new location (vLLM >= 0.6.x)
-    from vllm.multimodal.processing import BaseDummyInputsBuilder, ProcessorInputs
-except ImportError:
-    # Fall back to old location (vLLM < 0.6.x)
-    try:
-        from vllm.multimodal.profiling import BaseDummyInputsBuilder, ProcessorInputs
-    except ImportError:
-        # If neither location works, try individual imports
-        from vllm.multimodal.processing.dummy_inputs import BaseDummyInputsBuilder
-        from vllm.multimodal.processing.inputs import ProcessorInputs
+from vllm.multimodal.processing import BaseDummyInputsBuilder
 
 # Import VibeVoice components
 from vibevoice.modular.modular_vibevoice_tokenizer import (
@@ -553,15 +543,6 @@ class VibeVoiceProcessingInfo(BaseProcessingInfo):
             padding_value=config["padding_value"],
         )
 
-    def get_hf_processor(self, **kwargs):
-        """模型仓库不带 preprocessor_config.json，AutoProcessor.from_pretrained 会失败；
-        直接用自带的 feature extractor + tokenizer 拼一个 Qwen2AudioProcessor（仅 profiling 用）。"""
-        from transformers import Qwen2AudioProcessor
-        return Qwen2AudioProcessor(
-            feature_extractor=self.get_feature_extractor(**kwargs),
-            tokenizer=self.get_tokenizer(),
-        )
-
     def get_audio_token_info(self) -> dict:
         """
         Get audio special tokens and their IDs.
@@ -747,11 +728,6 @@ def _vibevoice_field_config(hf_inputs: Mapping[str, torch.Tensor]):
         "salt": MultiModalFieldConfig.batched("audio"),
     }
     
-    # Add optional Whisper features if present
-    if "input_features" in hf_inputs:
-        config["input_features"] = MultiModalFieldConfig.batched("audio")
-    if "feature_attention_mask" in hf_inputs:
-        config["feature_attention_mask"] = MultiModalFieldConfig.batched("audio")
     
     return config
 
@@ -861,20 +837,6 @@ class VibeVoiceMultiModalProcessor(BaseMultiModalProcessor[VibeVoiceProcessingIn
             )
         result.update(passthrough_data)
         return result
-
-
-    def _hf_processor_applies_updates(
-        self,
-        prompt_text: str,
-        mm_items,
-        hf_processor_mm_kwargs: Mapping[str, object],
-        tokenization_kwargs: Mapping[str, object],
-    ) -> bool:
-        """Return whether the HF processor applies prompt updates.
-        
-        Returns False because we handle token expansion via _get_prompt_updates.
-        """
-        return False
 
     def _get_mm_fields_config(
         self,
@@ -1121,16 +1083,13 @@ class VibeVoiceForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
         
         raw_audio_lengths = flatten_lengths(raw_audio_lengths)
 
-        # Streaming controls. Enabled by default; can be overridden per-call.
+        # Streaming controls live on the audio encoder; per-call overrides are
+        # not reachable (vLLM only passes processor output keys here).
         use_streaming_flag = bool(
-            kwargs.get(
-                "use_streaming",
-                getattr(self.audio_encoder, "enable_streaming", True),
-            )
+            getattr(self.audio_encoder, "enable_streaming", True),
         )
-        streaming_segment_duration = kwargs.get(
-            "streaming_segment_duration",
-            getattr(self.audio_encoder, "streaming_segment_duration", 60.0),
+        streaming_segment_duration = getattr(
+            self.audio_encoder, "streaming_segment_duration", 60.0,
         )
         
         # Process each audio through the VibeVoice encoder
@@ -1335,5 +1294,3 @@ class VibeVoiceForCausalLM(nn.Module, SupportsMultiModal, SupportsPP):
         return hidden_states
 
 
-# Alias for training checkpoint compatibility
-VibeVoiceForASRTraining = VibeVoiceForCausalLM
