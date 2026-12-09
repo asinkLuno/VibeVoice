@@ -553,6 +553,15 @@ class VibeVoiceProcessingInfo(BaseProcessingInfo):
             padding_value=config["padding_value"],
         )
 
+    def get_hf_processor(self, **kwargs):
+        """模型仓库不带 preprocessor_config.json，AutoProcessor.from_pretrained 会失败；
+        直接用自带的 feature extractor + tokenizer 拼一个 Qwen2AudioProcessor（仅 profiling 用）。"""
+        from transformers import Qwen2AudioProcessor
+        return Qwen2AudioProcessor(
+            feature_extractor=self.get_feature_extractor(**kwargs),
+            tokenizer=self.get_tokenizer(),
+        )
+
     def get_audio_token_info(self) -> dict:
         """
         Get audio special tokens and their IDs.
@@ -724,22 +733,6 @@ class VibeVoiceDummyInputsBuilder(BaseDummyInputsBuilder[VibeVoiceProcessingInfo
             )
         }
 
-    def get_dummy_processor_inputs(
-        self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, Any] | None = None,
-    ) -> ProcessorInputs:
-        """Build ProcessorInputs for dummy profiling."""
-        dummy_mm_data = self.get_dummy_mm_data(seq_len, mm_counts, mm_options)
-        dummy_mm_items = self.info.parse_mm_data(dummy_mm_data, validate=False)
-        return ProcessorInputs(
-            prompt=self.get_dummy_text(mm_counts),
-            mm_data_items=dummy_mm_items,
-            tokenization_kwargs={"truncation": False},
-        )
-
-
 def _vibevoice_field_config(hf_inputs: Mapping[str, torch.Tensor]):
     """Map HF processor output keys to audio modality.
     
@@ -810,53 +803,30 @@ class VibeVoiceMultiModalProcessor(BaseMultiModalProcessor[VibeVoiceProcessingIn
     and manages the prompt token replacement for audio placeholders.
     """
     
-    def _call_hf_processor(
+    def _apply_hf_processor_main(
         self,
-        prompt: str,
-        mm_data: Mapping[str, object],
-        mm_kwargs: Mapping[str, object],
-        tok_kwargs: Mapping[str, object],
+        mm_items,
+        hf_processor_mm_kwargs: Mapping[str, object],
     ) -> BatchFeature:
+        """vLLM 0.30 的处理器入口。
+
+        prompt 分词在上游 ProcessorInputs 完成、`<|AUDIO|>` 的展开交给
+        `_get_prompt_updates`，所以这里只需要把原始波形透传成 mm kwargs。
         """
-        Process prompt and audio for vLLM multimodal pipeline.
-        
-        We intentionally do NOT run a HF processor that would pre-expand
-        `<|AUDIO|>` inside this method. Instead we:
-        1) Tokenize the prompt as-is (so `<|AUDIO|>` stays a single token)
-        2) Store raw audio tensors for `embed_multimodal` to encode later
-        3) Let vLLM call `_get_prompt_updates` to expand the single `<|AUDIO|>`
-           into the full ASR format: [speech_start] + N*[speech_pad] + [speech_end] + [\\n]
-        """
-        # Handle the case where 'audios' key is used (transformers deprecation)
-        mm_data = dict(mm_data)  # Make a mutable copy
-        audios = mm_data.pop("audios", None)
-        if audios is not None and "audio" not in mm_data:
-            mm_data["audio"] = audios
-        
-        # Text-only input handling
-        if not mm_data.get("audio"):
-            prompt_ids = self.info.get_tokenizer().encode(prompt)
-            prompt_ids = self._apply_hf_processor_tokens_only(prompt_ids)
-            return BatchFeature(dict(input_ids=[prompt_ids]), tensor_type="pt")
-        
-        # Get raw audio data
-        raw_audio_list = mm_data.get("audio")
+        processor_data, passthrough_data = self._get_hf_mm_data(mm_items)
+        raw_audio_list = processor_data.get("audios")
+        if raw_audio_list is None:
+            raw_audio_list = processor_data.get("audio") or []
         if isinstance(raw_audio_list, np.ndarray):
             raw_audio_list = [raw_audio_list]
-        elif not isinstance(raw_audio_list, list):
+        elif raw_audio_list is not None:
             raw_audio_list = list(raw_audio_list)
-        
-        # Tokenize prompt directly to preserve <|AUDIO|> as a single token
-        # vLLM will expand it via _get_prompt_updates
-        tokenizer = self.info.get_tokenizer()
-        prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
-        prompt_ids = self._apply_hf_processor_tokens_only(prompt_ids)
-        
-        # Create result with input_ids
-        result = BatchFeature(dict(input_ids=[prompt_ids]), tensor_type="pt")
-        
-        # Add raw audio tensors for VibeVoice encoder
-        # Stack into a single tensor for vLLM's batched field config
+
+        # 命中等长音频的 MM cache 时 mm_items 为空，这里直接返回空 kwargs（原实现会
+        # 在 max() 上抛 "max() iterable argument is empty"，导致第二次相同请求 400）。
+        if not raw_audio_list:
+            return BatchFeature(dict(passthrough_data))
+
         max_len = max(len(a) for a in raw_audio_list)
         raw_audio_tensors = []
         audio_lengths = []
@@ -864,16 +834,18 @@ class VibeVoiceMultiModalProcessor(BaseMultiModalProcessor[VibeVoiceProcessingIn
             audio_len = len(audio)
             audio_lengths.append(audio_len)
             if audio_len < max_len:
-                audio = np.pad(audio, (0, max_len - audio_len), mode='constant')
-            raw_audio_tensors.append(torch.from_numpy(audio).float())
-        
-        # Stack into [num_audios, max_len] tensor
-        stacked_audio = torch.stack(raw_audio_tensors, dim=0)  # Shape: [num_audios, max_len]
-        result["raw_audio"] = stacked_audio
-        # Convert lengths to tensor as well
-        result["raw_audio_lengths"] = torch.tensor(audio_lengths, dtype=torch.long)
-        
-        # Add a random salt to ensure unique hash and bypass cache
+                audio = np.pad(audio, (0, max_len - audio_len), mode="constant")
+            raw_audio_tensors.append(torch.from_numpy(np.asarray(audio)).float())
+
+        result = BatchFeature(
+            {
+                "raw_audio": torch.stack(raw_audio_tensors, dim=0),
+                "raw_audio_lengths": torch.tensor(audio_lengths, dtype=torch.long),
+            },
+            tensor_type="pt",
+        )
+
+        # 随机 salt：避免按 mm hash 复用编码结果。
         #
         # Streaming is the exception, and needs the opposite. A session re-sends
         # its whole audio list every turn and pins the already-encoded windows
@@ -882,11 +854,14 @@ class VibeVoiceMultiModalProcessor(BaseMultiModalProcessor[VibeVoiceProcessingIn
         # it could reuse -- turning a flat per-turn cost into an O(N) one.
         if not _is_streaming_asr(self.info.get_hf_config()):
             import uuid
-            # Use a random integer for salt
-            salt_val = hash(str(uuid.uuid4())) % 100000
-            result["salt"] = torch.tensor([salt_val], dtype=torch.long).expand(len(raw_audio_list))
 
+            salt_val = hash(str(uuid.uuid4())) % 100000
+            result["salt"] = torch.tensor([salt_val], dtype=torch.long).expand(
+                len(raw_audio_list)
+            )
+        result.update(passthrough_data)
         return result
+
 
     def _hf_processor_applies_updates(
         self,
@@ -1022,8 +997,9 @@ class VibeVoiceMultiModalProcessor(BaseMultiModalProcessor[VibeVoiceProcessingIn
         return [
             PromptReplacement(
                 modality="audio",
-                # Keep string placeholder matching for maximum vLLM compatibility.
-                target=audio_token,
+                # vLLM 0.30 的 target 必须是 token id 序列（会 tuple(target) 并
+                # tokenizer.decode(target)），传字符串/int 都会报错。
+                target=[int(audio_token_id)],
                 replacement=get_replacement,
             )
         ]
